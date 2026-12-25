@@ -51,7 +51,7 @@ function sanitizeLogText(value, limit = SAFE_LOG_VALUE_LIMIT, options = {}) {
     if (options.redactUrls !== false) {
         text = text.replace(/https?:\/\/[^\s)\]}>,]+/gi, '[url]');
     }
-    for (const secretName of ['OPENROUTER_API_KEY', 'NVIDIA_API_KEY', 'XBANGDAN_API_URL']) {
+    for (const secretName of ['OPENROUTER_API_KEY', 'NVIDIA_API_KEY', 'KADO_API_KEY', 'XBANGDAN_API_URL']) {
         const secret = String(process.env[secretName] || '');
         for (const valuePart of secret.split(/\r?\n/).map(part => part.trim()).filter(part => part.length >= 8)) {
             text = text.split(valuePart).join('[redacted]');
@@ -71,7 +71,7 @@ function redactSensitiveModelOutput(value) {
         });
     };
 
-    for (const secretName of ['OPENROUTER_API_KEY', 'NVIDIA_API_KEY']) {
+    for (const secretName of ['OPENROUTER_API_KEY', 'NVIDIA_API_KEY', 'KADO_API_KEY']) {
         const secret = String(process.env[secretName] || '');
         for (const part of secret.split(/\r?\n/).map(item => item.trim()).filter(item => item.length >= 8)) {
             if (text.includes(part)) {
@@ -406,7 +406,7 @@ function readConfig() {
     } catch (error) {
         throw new PipelineError(`配置文件无法读取：${error.message}`, { code: 'CONFIG_READ_ERROR' });
     }
-    const requiredNumberFields = ['temperature', 'top_p', 'max_tokens', 'minimum_topics', 'openrouter_request_timeout_ms', 'nvidia_request_timeout_ms', 'stream_idle_timeout_ms', 'overall_task_timeout_ms'];
+    const requiredNumberFields = ['temperature', 'top_p', 'max_tokens', 'minimum_topics', 'openrouter_request_timeout_ms', 'nvidia_request_timeout_ms', 'kado_request_timeout_ms', 'stream_idle_timeout_ms', 'overall_task_timeout_ms'];
     for (const field of requiredNumberFields) {
         if (!Number.isFinite(Number(config[field]))) throw new PipelineError(`配置项 ${field} 必须是数字`, { code: 'CONFIG_INVALID' });
     }
@@ -416,12 +416,27 @@ function readConfig() {
     if (config.nvidia_api !== 'https://integrate.api.nvidia.com/v1/chat/completions') {
         throw new PipelineError('nvidia_api 必须使用 NVIDIA 官方 chat/completions 地址');
     }
+    if (config.kado_api !== 'https://api.kado.so/v1/chat/completions') {
+        throw new PipelineError('kado_api 必须使用 Kado 官方 chat/completions 地址');
+    }
     if (String(config.openrouter_model || '') !== 'openrouter/free') {
         throw new PipelineError('openrouter_model 必须固定为 openrouter/free', { code: 'CONFIG_INVALID' });
     }
-    if (!Array.isArray(config.nvidia_models) || config.nvidia_models.length < 1
+    if (String(config.kado_model || '') !== 'kado') {
+        throw new PipelineError('kado_model 必须固定为 kado', { code: 'CONFIG_INVALID' });
+    }
+    if (!Array.isArray(config.kado_safety_identifiers) || config.kado_safety_identifiers.length !== 10
+        || new Set(config.kado_safety_identifiers).size !== config.kado_safety_identifiers.length
+        || config.kado_safety_identifiers.some(value => typeof value !== 'string' || value.length < 4 || value.length > 128 || /\s/.test(value))) {
+        throw new PipelineError('kado_safety_identifiers 必须是 10 个不重复的固定标识（每个 4 到 128 字符且不含空白）', { code: 'CONFIG_INVALID' });
+    }
+    // nvidia_models is optional while the NVIDIA candidates are dormant; when
+    // present it must still describe only registered NVIDIA_MODEL_SPECS so the
+    // retained generateNvidia() path can be re-enabled without config changes
+    // beyond restoring the candidate list in generateWithFallback().
+    if (config.nvidia_models !== undefined && (!Array.isArray(config.nvidia_models) || config.nvidia_models.length < 1
         || new Set(config.nvidia_models).size !== config.nvidia_models.length
-        || config.nvidia_models.some(modelId => typeof modelId !== 'string' || !Object.hasOwn(NVIDIA_MODEL_SPECS, modelId))) {
+        || config.nvidia_models.some(modelId => typeof modelId !== 'string' || !Object.hasOwn(NVIDIA_MODEL_SPECS, modelId)))) {
         throw new PipelineError(`nvidia_models 必须是非空且无重复的模型列表，支持 ${Object.keys(NVIDIA_MODEL_SPECS).join(', ')}`, { code: 'CONFIG_INVALID' });
     }
     if (!Number.isInteger(Number(config.minimum_topics)) || Number(config.minimum_topics) < 1 || Number(config.minimum_topics) > 15) {
@@ -430,6 +445,7 @@ function readConfig() {
     if (Number(config.max_tokens) < 1
         || Number(config.openrouter_request_timeout_ms) < 1_000 || Number(config.openrouter_request_timeout_ms) > 1_200_000
         || Number(config.nvidia_request_timeout_ms) < 1_000 || Number(config.nvidia_request_timeout_ms) > 1_200_000
+        || Number(config.kado_request_timeout_ms) < 1_000 || Number(config.kado_request_timeout_ms) > 1_200_000
         || Number(config.stream_idle_timeout_ms) < 1_000 || Number(config.stream_idle_timeout_ms) > 600_000
         || Number(config.overall_task_timeout_ms) < 60_000 || Number(config.overall_task_timeout_ms) > 1_500_000) {
         throw new PipelineError('模型输出上限、超时或整体任务超出允许范围');
@@ -813,6 +829,230 @@ async function callOpenRouter(config, apiKey, messages, timeoutMs, attempt = 1) 
     } finally {
         clearTimeout(totalTimeout);
         await dispatcher.close().catch(() => {});
+    }
+}
+
+// Kado requires a stable, opaque safety_identifier per logical user. This
+// cron-driven pipeline has no individual end users, so it cycles through the
+// 10 fixed identifiers configured in kado_safety_identifiers (config.json).
+// In GitHub Actions the cursor is seeded from GITHUB_RUN_NUMBER so the
+// rotation continues across workflow runs (each run is a fresh process);
+// within a process every Kado request advances the cursor by one.
+let kadoSafetyIdentifierCursor = (() => {
+    const runNumber = Number(process.env.GITHUB_RUN_NUMBER);
+    return Number.isInteger(runNumber) && runNumber >= 0 ? runNumber : 0;
+})();
+
+function nextKadoSafetyIdentifier(identifiers) {
+    if (!Array.isArray(identifiers) || identifiers.length < 1
+        || identifiers.some(value => typeof value !== 'string' || !value)) {
+        throw new PipelineError('kado_safety_identifiers 必须是至少包含一个标识的数组', { code: 'CONFIG_INVALID' });
+    }
+    const index = kadoSafetyIdentifierCursor % identifiers.length;
+    kadoSafetyIdentifierCursor += 1;
+    return { safetyIdentifier: identifiers[index], index: index + 1 };
+}
+
+async function callKado(config, apiKey, messages, timeoutMs, attempt = 1) {
+    const controller = new AbortController();
+    const dispatcher = createAiDispatcher(timeoutMs);
+    let totalTimedOut = false;
+    let responseContentType = '';
+    const totalTimeout = setTimeout(() => {
+        totalTimedOut = true;
+        controller.abort();
+    }, timeoutMs);
+    const safety = nextKadoSafetyIdentifier(config.kado_safety_identifiers);
+    try {
+        const requestHeaders = {
+            accept: 'text/event-stream',
+            'content-type': 'application/json',
+        };
+        const requestBody = {
+            model: config.kado_model,
+            safety_identifier: safety.safetyIdentifier,
+            messages,
+            temperature: Number(config.temperature),
+            top_p: Number(config.top_p),
+            max_tokens: Number(config.max_tokens),
+            stream: true,
+        };
+        appendModelRequestArtifact({
+            provider: 'kado',
+            modelId: config.kado_model,
+            attempt,
+            headers: requestHeaders,
+            body: requestBody,
+        });
+        safeRawLog('info', 'ai', 'REQUEST_RAW', {
+            provider: 'kado',
+            url: '[redacted]',
+            headers: JSON.stringify(requestHeaders),
+            body: JSON.stringify(requestBody),
+        });
+        const response = await fetch(config.kado_api, {
+            method: 'POST',
+            headers: {
+                authorization: `Bearer ${apiKey}`,
+                ...requestHeaders,
+            },
+            body: JSON.stringify(requestBody),
+            dispatcher,
+            signal: controller.signal,
+        });
+        if (!response.ok) {
+            const status = response.status;
+            const rawResponse = await response.text().catch(() => '');
+            const retryable = [401, 403, 408, 409, 429].includes(status) || status >= 500;
+            throw new PipelineError(`Kado 返回 HTTP ${status}`, {
+                code: `AI_HTTP_${status}`, retryable, status,
+                contentType: String(response.headers.get('content-type') || '').toLowerCase(),
+                rawResponse,
+            });
+        }
+        const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+        responseContentType = contentType;
+        let result;
+        if (contentType.includes('text/event-stream')) {
+            result = await readOpenRouterStream(response, Math.min(Number(config.stream_idle_timeout_ms), timeoutMs), controller, 'Kado');
+            result.contentType = contentType;
+        } else {
+            let data;
+            let rawResponse = '';
+            try {
+                rawResponse = await response.text();
+                data = JSON.parse(rawResponse);
+            } catch (error) {
+                if (totalTimedOut || error?.name === 'AbortError') throw error;
+                throw new PipelineError('Kado 返回了无效 JSON', {
+                    code: 'AI_INVALID_RESPONSE', retryable: true, rawResponse,
+                    contentType,
+                });
+            }
+            result = {
+                content: contentToText(data?.choices?.[0]?.message?.content ?? data?.output_text).trim(),
+                model: String(data?.model || ''),
+                finishReason: String(data?.choices?.[0]?.finish_reason || ''),
+                responseBytes: Buffer.byteLength(JSON.stringify(data)),
+                promptTokens: Number(data?.usage?.prompt_tokens) || 0,
+                completionTokens: Number(data?.usage?.completion_tokens) || 0,
+                contentChars: contentToText(data?.choices?.[0]?.message?.content ?? data?.output_text).trim().length,
+                reasoningChars: contentToText(data?.choices?.[0]?.message?.reasoning_content ?? data?.choices?.[0]?.message?.reasoning).trim().length,
+                reasoningTokens: Number(data?.usage?.completion_tokens_details?.reasoning_tokens ?? data?.usage?.reasoning_tokens) || 0,
+                contentType,
+                rawResponse,
+            };
+        }
+        if (!result.content) {
+            throw new PipelineError('Kado 返回空内容', {
+                code: 'AI_EMPTY_RESPONSE',
+                retryable: true,
+                model: result.model,
+                finishReason: result.finishReason,
+                responseBytes: result.responseBytes,
+                promptTokens: result.promptTokens,
+                completionTokens: result.completionTokens,
+                contentChars: result.contentChars,
+                reasoningChars: result.reasoningChars,
+                reasoningTokens: result.reasoningTokens,
+                contentType: result.contentType,
+                rawResponse: result.rawResponse,
+            });
+        }
+        return { ...result, safetyIdentifier: safety.safetyIdentifier, safetyIdentifierIndex: safety.index };
+    } catch (error) {
+        let failure;
+        if (totalTimedOut || error?.name === 'AbortError') {
+            failure = new PipelineError(`Kado 请求超过 ${Math.round(timeoutMs / 1000)} 秒`, {
+                code: 'AI_REQUEST_TIMEOUT',
+                retryable: true,
+                content: error?.content,
+                finishReason: error?.finishReason,
+                responseBytes: error?.responseBytes,
+                promptTokens: error?.promptTokens,
+                completionTokens: error?.completionTokens,
+                contentChars: error?.contentChars,
+                reasoningChars: error?.reasoningChars,
+                reasoningTokens: error?.reasoningTokens,
+                contentType: error?.contentType || responseContentType,
+                rawResponse: error?.rawResponse,
+            });
+        } else if (error instanceof PipelineError) {
+            failure = error;
+        } else {
+            failure = new PipelineError('Kado 网络请求失败', { code: 'AI_NETWORK_ERROR', retryable: true });
+        }
+        if (!failure.contentType) failure.contentType = responseContentType;
+        appendModelFailureArtifact({ provider: 'kado', modelId: config.kado_model, attempt, failure });
+        throw failure;
+    } finally {
+        clearTimeout(totalTimeout);
+        await dispatcher.close().catch(() => {});
+    }
+}
+
+async function generateKado(config, keys, entries, timeoutMs = Number(config.kado_request_timeout_ms), attempt = 1) {
+    if (!Array.isArray(keys) || keys.length < 1) {
+        throw new PipelineError('KADO_API_KEY 池为空', { code: 'API_KEY_LIST_MISSING' });
+    }
+    const messages = buildAiMessages(entries);
+    const requestStartedAt = Date.now();
+    safeLog('info', 'ai', 'REQUEST_START', { request_limit: 1, provider: 'kado', model_id: config.kado_model, timeout_ms: timeoutMs, attempt });
+    try {
+        const response = await callKado(config, shuffle(keys)[0], messages, timeoutMs, attempt);
+        logCompleteModelOutput('info', 'kado', response.model || config.kado_model, response.content);
+        appendModelOutputArtifact({
+            provider: 'kado',
+            modelId: response.model || config.kado_model,
+            attempt,
+            content: response.content,
+            response,
+        });
+        let parsed;
+        try {
+            parsed = parseAIOutput(response.content, entries, Number(config.minimum_topics));
+        } catch (error) {
+            if (error instanceof PipelineError) {
+                error.model = response.model;
+                error.finishReason = response.finishReason;
+                error.responseBytes = response.responseBytes;
+                error.promptTokens = response.promptTokens;
+                error.completionTokens = response.completionTokens;
+                error.contentChars = response.contentChars;
+                error.reasoningChars = response.reasoningChars;
+                error.reasoningTokens = response.reasoningTokens;
+                error.contentType = response.contentType;
+                error.rawResponse = response.rawResponse;
+            }
+            throw error;
+        }
+        safeLog('info', 'ai', 'REQUEST_SUCCESS', {
+            provider: 'kado', attempt,
+            duration_ms: Date.now() - requestStartedAt,
+            model: response.model || config.kado_model,
+            model_id: config.kado_model,
+            safety_identifier_index: response.safetyIdentifierIndex || undefined,
+            finish_reason: response.finishReason || undefined,
+            response_bytes: response.responseBytes || undefined,
+            prompt_tokens: response.promptTokens || undefined,
+            completion_tokens: response.completionTokens || undefined,
+            grouped_topics: parsed.groups.length,
+        });
+        logTransportSummary('info', 'kado', response.model || config.kado_model, 200, response);
+        return {
+            ...parsed,
+            model: response.model || config.kado_model,
+            model_id: config.kado_model,
+        };
+    } catch (error) {
+        const failure = error instanceof PipelineError ? error : new PipelineError('Kado AI 处理失败', { code: 'AI_UNEXPECTED_ERROR', model: config.kado_model });
+        safeLog('warn', 'ai', 'REQUEST_FAILED_NO_RETRY', {
+            provider: 'kado', attempt, code: failure.code,
+            duration_ms: Date.now() - requestStartedAt, status: failure.status || undefined,
+            model: failure.model || config.kado_model, parsed_topics: failure.parsedTopics || undefined,
+            detail: failure.message,
+        });
+        throw failure;
     }
 }
 
@@ -1378,10 +1618,14 @@ async function generateOnce(config, keys, entries, timeoutMs = Number(config.ope
     }
 }
 
-async function generateWithFallback(config, openRouterKeys, nvidiaKeys, entries) {
+async function generateWithFallback(config, credentials, entries) {
     const deadline = Date.now() + Number(config.overall_task_timeout_ms);
+    // NVIDIA is intentionally dormant: callNvidia()/generateNvidia() and
+    // NVIDIA_MODEL_SPECS are retained so it can be re-enabled later by
+    // inserting its candidates here (and restoring the NVIDIA_API_KEY
+    // secret wiring in the workflow). Current chain: Kado, then OpenRouter.
     const candidates = [
-        ...config.nvidia_models.map(model => ({ provider: 'nvidia', model, limitMs: Number(config.nvidia_request_timeout_ms) })),
+        { provider: 'kado', model: config.kado_model, limitMs: Number(config.kado_request_timeout_ms) },
         { provider: 'openrouter', model: config.openrouter_model, limitMs: Number(config.openrouter_request_timeout_ms) },
     ];
     const failures = [];
@@ -1395,10 +1639,10 @@ async function generateWithFallback(config, openRouterKeys, nvidiaKeys, entries)
             });
         }
         try {
-            if (candidate.provider === 'nvidia') {
-                return await generateNvidia(config, nvidiaKeys, entries, timeoutMs, candidate.model, index + 1);
+            if (candidate.provider === 'kado') {
+                return await generateKado(config, credentials.kadoKeys, entries, timeoutMs, index + 1);
             }
-            return await generateOnce(config, openRouterKeys, entries, timeoutMs);
+            return await generateOnce(config, credentials.openRouterKeys, entries, timeoutMs);
         } catch (error) {
             const failure = error instanceof PipelineError ? error : new PipelineError('AI 处理失败', { code: 'AI_UNEXPECTED_ERROR' });
             failures.push(`${candidate.provider} ${candidate.model} 失败（${failure.code}）：${failure.message}`);
@@ -1419,26 +1663,29 @@ async function main() {
     const config = await runPhase('config', async () => readConfig(), value => ({
         openrouter_request_timeout_ms: Number(value.openrouter_request_timeout_ms),
         nvidia_request_timeout_ms: Number(value.nvidia_request_timeout_ms),
+        kado_request_timeout_ms: Number(value.kado_request_timeout_ms),
         stream_idle_timeout_ms: Number(value.stream_idle_timeout_ms),
         overall_task_timeout_ms: Number(value.overall_task_timeout_ms),
         openrouter_model: value.openrouter_model,
+        kado_model: value.kado_model,
+        kado_safety_identifier_count: value.kado_safety_identifiers?.length,
         nvidia_models: value.nvidia_models,
     }));
     const credentials = await runPhase('credentials', async () => ({
         sourceUrl: readSecret('XBANGDAN_API_URL'),
         openRouterKeys: readApiKeys(),
-        nvidiaKeys: readSecretLines('NVIDIA_API_KEY'),
-    }), value => ({ openrouter_key_count: value.openRouterKeys.length, nvidia_key_count: value.nvidiaKeys.length }));
-    if (credentials.nvidiaKeys.length < 1) throw new PipelineError('NVIDIA_API_KEY 中没有可用 Key', { code: 'API_KEY_LIST_MISSING' });
+        kadoKeys: readSecretLines('KADO_API_KEY'),
+    }), value => ({ openrouter_key_count: value.openRouterKeys.length, kado_key_count: value.kadoKeys.length }));
+    if (credentials.kadoKeys.length < 1) throw new PipelineError('KADO_API_KEY 中没有可用 Key', { code: 'API_KEY_LIST_MISSING' });
     const feed = await runPhase('upstream', async () => downloadFeed(credentials.sourceUrl), value => ({
         rate_count: value.rate.length,
         views_count: value.views.length,
     }));
     const entries = await runPhase('extract', async () => extractEntries(feed), value => ({ posts: value.length }));
     initializeModelOutputArtifact();
-    const parsed = await runPhase('ai', async () => generateWithFallback(config, credentials.openRouterKeys, credentials.nvidiaKeys, entries), value => ({
+    const parsed = await runPhase('ai', async () => generateWithFallback(config, credentials, entries), value => ({
         grouped_topics: value.groups.length,
-        model: value.model || config.openrouter_model,
+        model: value.model || config.kado_model,
     }));
     const finalData = await runPhase('build', async () => buildFinalData(feed, entries, parsed, config), value => ({ topics: value.topics.length }));
     const contents = await runPhase('validate', async () => validateFinalData(finalData, Number(config.minimum_topics)), value => ({
@@ -1448,7 +1695,7 @@ async function main() {
     return { topics: finalData.topics.length, posts: entries.length };
 }
 
-export { MAX_MODEL_OUTPUT_ARTIFACT_BYTES, SAFE_LOG_LIMIT_BYTES, SYSTEM_PROMPT, appendModelOutputArtifact, buildFinalData, extractEntries, generateNvidia, generateOnce, generateWithFallback, initializeModelOutputArtifact, logCompleteModelOutput, parseAIOutput, readOpenRouterStream, redactSensitiveModelOutput, sanitizeLogText, validateFinalData };
+export { MAX_MODEL_OUTPUT_ARTIFACT_BYTES, SAFE_LOG_LIMIT_BYTES, SYSTEM_PROMPT, appendModelOutputArtifact, buildFinalData, extractEntries, generateKado, generateNvidia, generateOnce, generateWithFallback, initializeModelOutputArtifact, logCompleteModelOutput, nextKadoSafetyIdentifier, parseAIOutput, readOpenRouterStream, redactSensitiveModelOutput, sanitizeLogText, validateFinalData };
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     const runStartedAt = Date.now();

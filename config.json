@@ -1,17 +1,28 @@
 {
   "ai_api": "https://openrouter.ai/api/v1/chat/completions",
   "nvidia_api": "https://integrate.api.nvidia.com/v1/chat/completions",
+  "kado_api": "https://api.kado.so/v1/chat/completions",
   "openrouter_model": "openrouter/free",
-  "nvidia_models": [
-    "stepfun-ai/step-5-preview",
-    "nvidia/nemotron-3-ultra-550b-a55b"
+  "kado_model": "kado",
+  "kado_safety_identifiers": [
+    "usr_ai_data_server_01",
+    "usr_ai_data_server_02",
+    "usr_ai_data_server_03",
+    "usr_ai_data_server_04",
+    "usr_ai_data_server_05",
+    "usr_ai_data_server_06",
+    "usr_ai_data_server_07",
+    "usr_ai_data_server_08",
+    "usr_ai_data_server_09",
+    "usr_ai_data_server_10"
   ],
   "temperature": 1,
   "top_p": 0.95,
-  "max_tokens": 32768,
+  "max_tokens": 256000,
   "minimum_topics": 3,
   "openrouter_request_timeout_ms": 1200000,
   "nvidia_request_timeout_ms": 1200000,
+  "kado_request_timeout_ms": 1200000,
   "stream_idle_timeout_ms": 180000,
   "overall_task_timeout_ms": 1500000
 }

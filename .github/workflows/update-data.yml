@@ -116,7 +116,7 @@ jobs:
         env:
           XBANGDAN_API_URL: ${{ secrets.XBANGDAN_API_URL }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          KADO_API_KEY: ${{ secrets.KADO_API_KEY }}
         run: node scripts/update-data.mjs
 
       - name: Upload sanitized AI model output

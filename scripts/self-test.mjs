@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { MAX_MODEL_OUTPUT_ARTIFACT_BYTES, SAFE_LOG_LIMIT_BYTES, SYSTEM_PROMPT, appendModelOutputArtifact, buildFinalData, extractEntries, generateWithFallback, generateOnce, initializeModelOutputArtifact, logCompleteModelOutput, parseAIOutput, readOpenRouterStream, redactSensitiveModelOutput, sanitizeLogText, validateFinalData } from './update-data.mjs';
+import { MAX_MODEL_OUTPUT_ARTIFACT_BYTES, SAFE_LOG_LIMIT_BYTES, SYSTEM_PROMPT, appendModelOutputArtifact, buildFinalData, extractEntries, generateNvidia, generateWithFallback, generateOnce, initializeModelOutputArtifact, logCompleteModelOutput, nextKadoSafetyIdentifier, parseAIOutput, readOpenRouterStream, redactSensitiveModelOutput, sanitizeLogText, validateFinalData } from './update-data.mjs';
 
 const modelOutputArtifactUrl = new URL('../data/ai_model_output.txt', import.meta.url);
 
@@ -191,6 +191,7 @@ assert.equal(sanitized.includes('secret.example.test'), false);
 assert.equal(sanitized.length < 550, true);
 
 process.env.NVIDIA_API_KEY = 'nvapi-test-secret-value-987654';
+process.env.KADO_API_KEY = 'kado-test-secret-value-555';
 const artifactSanitized = redactSensitiveModelOutput([
     'normal post URL: https://example.com/public-post',
     'key exact: nvapi-test-secret-value-987654',
@@ -226,7 +227,10 @@ const originalFetch = globalThis.fetch;
 const aiConfig = {
     ai_api: 'https://openrouter.ai/api/v1/chat/completions',
     nvidia_api: 'https://integrate.api.nvidia.com/v1/chat/completions',
+    kado_api: 'https://api.kado.so/v1/chat/completions',
     openrouter_model: 'openrouter/free',
+    kado_model: 'kado',
+    kado_safety_identifiers: Array.from({ length: 10 }, (_, i) => `usr_ai_data_server_${String(i + 1).padStart(2, '0')}`),
     nvidia_models: ['stepfun-ai/step-5-preview', 'nvidia/nemotron-3-ultra-550b-a55b'],
     temperature: 1,
     top_p: 0.95,
@@ -234,9 +238,11 @@ const aiConfig = {
     minimum_topics: 3,
     openrouter_request_timeout_ms: 1_000,
     nvidia_request_timeout_ms: 1_000,
+    kado_request_timeout_ms: 1_000,
     stream_idle_timeout_ms: 1_000,
     overall_task_timeout_ms: 6_000,
 };
+const fallbackCredentials = { kadoKeys: ['test-kado-key'], openRouterKeys: ['test-openrouter-key'] };
 const validModelContent = [
     '第一组测试新闻事件----10001,10002----#测试,#第一组,#新闻',
     '第二组测试新闻事件----10003,10004----#测试,#第二组,#新闻',
@@ -284,7 +290,9 @@ try {
             choices: [{ message: { content: validModelContent }, finish_reason: 'stop' }],
         });
     };
-    const result = await generateWithFallback(aiConfig, ['test-openrouter-key'], ['test-nvidia-key'], entries);
+    // NVIDIA candidate functions are retained for direct use even though the
+    // default fallback chain no longer selects them.
+    const result = await generateNvidia(aiConfig, ['test-nvidia-key'], entries, 1_000, 'stepfun-ai/step-5-preview', 1);
     assert.equal(result.model, 'stepfun-ai/step-5-preview');
 } finally {
     globalThis.fetch = originalFetch;
@@ -329,7 +337,11 @@ try {
             '',
         ].join('\n'), { headers: { 'content-type': 'text/event-stream' } });
     };
-    const result = await generateWithFallback(aiConfig, ['test-openrouter-key'], ['test-nvidia-key'], entries);
+    await assert.rejects(
+        () => generateNvidia(aiConfig, ['test-nvidia-key'], entries, 1_000, 'stepfun-ai/step-5-preview', 1),
+        error => error?.code === 'AI_HTTP_503',
+    );
+    const result = await generateNvidia(aiConfig, ['test-nvidia-key'], entries, 1_000, 'nvidia/nemotron-3-ultra-550b-a55b', 2);
     assert.equal(result.model_id, 'nvidia/nemotron-3-ultra-550b-a55b');
     assert.equal(result.groups.length, 3);
 } finally {
@@ -357,7 +369,7 @@ try {
             choices: [{ message: { content: validModelContent }, finish_reason: 'stop' }],
         });
     };
-    const result = await generateWithFallback(aiConfig, ['test-openrouter-key'], ['test-nvidia-key'], entries);
+    const result = await generateNvidia(aiConfig, ['test-nvidia-key'], entries, 1_000, 'stepfun-ai/step-5-preview', 1);
     assert.equal(result.model_id, 'stepfun-ai/step-5-preview');
 } finally {
     globalThis.fetch = originalFetch;
@@ -374,7 +386,11 @@ try {
             choices: [{ message: { content: validationFallbackRequestCount === 1 ? '无法解析的模型输出' : validModelContent }, finish_reason: 'stop' }],
         });
     };
-    const result = await generateWithFallback(aiConfig, ['test-openrouter-key'], ['test-nvidia-key'], entries);
+    await assert.rejects(
+        () => generateNvidia(aiConfig, ['test-nvidia-key'], entries, 1_000, 'stepfun-ai/step-5-preview', 1),
+        error => error?.code === 'AI_OUTPUT_VALIDATION_FAILED',
+    );
+    const result = await generateNvidia(aiConfig, ['test-nvidia-key'], entries, 1_000, 'nvidia/nemotron-3-ultra-550b-a55b', 2);
     assert.equal(result.model_id, 'nvidia/nemotron-3-ultra-550b-a55b');
 } finally {
     globalThis.fetch = originalFetch;
@@ -388,18 +404,17 @@ try {
         return new Response('', { status: 500 });
     };
     await assert.rejects(
-        () => generateWithFallback(aiConfig, ['test-openrouter-key'], ['test-nvidia-key'], entries),
+        () => generateWithFallback(aiConfig, fallbackCredentials, entries),
         error => error?.code === 'AI_ALL_MODELS_FAILED'
-            && error.message.includes('OpenRouter')
-            && error.message.includes('stepfun-ai/step-5-preview')
-            && error.message.includes('nvidia/nemotron-3-ultra-550b-a55b'),
+            && error.message.includes('kado kado')
+            && error.message.includes('openrouter openrouter/free'),
     );
 } finally {
     globalThis.fetch = originalFetch;
 }
-assert.equal(bothFailRequestCount, 3);
+assert.equal(bothFailRequestCount, 2);
 
-// Every supported failure must advance through both NVIDIA models to OpenRouter.
+// Every supported failure must advance from Kado to OpenRouter.
 for (const failureType of ['http', 'network', 'timeout', 'json', 'empty', 'validation', 'stream']) {
     const requestedModels = [];
     try {
@@ -415,7 +430,14 @@ for (const failureType of ['http', 'network', 'timeout', 'json', 'empty', 'valid
                     choices: [{ message: { content: validModelContent }, finish_reason: 'stop' }],
                 });
             }
-            assert.equal(options.headers.authorization, 'Bearer test-nvidia-key');
+            assert.equal(String(url), aiConfig.kado_api);
+            assert.equal(options.headers.authorization, 'Bearer test-kado-key');
+            assert.equal(payload.model, 'kado');
+            assert.equal(payload.stream, true);
+            assert.equal(payload.temperature, aiConfig.temperature);
+            assert.equal(payload.top_p, aiConfig.top_p);
+            assert.equal(payload.max_tokens, aiConfig.max_tokens);
+            assert.equal(aiConfig.kado_safety_identifiers.includes(payload.safety_identifier), true);
             if (failureType === 'http') return new Response('', { status: 429 });
             if (failureType === 'network') throw new TypeError('fetch failed');
             if (failureType === 'timeout') throw new DOMException('timed out', 'AbortError');
@@ -427,17 +449,19 @@ for (const failureType of ['http', 'network', 'timeout', 'json', 'empty', 'valid
             }
             return Response.json({ choices: [{ message: { content: failureType === 'empty' ? '' : '无效话题格式' } }] });
         };
-        const result = await generateWithFallback(aiConfig, ['test-openrouter-key'], ['test-nvidia-key'], entries);
+        const result = await generateWithFallback(aiConfig, fallbackCredentials, entries);
         assert.equal(result.model, 'test/actual-free-model:free');
         assert.equal(result.groups.length, 3);
-        assert.deepEqual(requestedModels, [...aiConfig.nvidia_models, 'openrouter/free'], failureType);
+        assert.deepEqual(requestedModels, ['kado', 'openrouter/free'], failureType);
     } finally {
         globalThis.fetch = originalFetch;
     }
 }
 
-// The configured list determines NVIDIA priority and can contain just one model.
-for (const nvidiaModels of [[...aiConfig.nvidia_models].reverse(), [aiConfig.nvidia_models[1]]]) {
+// NVIDIA is dormant: even when nvidia_models is present in config, the
+// default fallback chain must not call it (generateNvidia stays available
+// for direct use / future re-enable, as tested above).
+{
     const requestedModels = [];
     try {
         globalThis.fetch = async (_url, options) => {
@@ -445,12 +469,19 @@ for (const nvidiaModels of [[...aiConfig.nvidia_models].reverse(), [aiConfig.nvi
             requestedModels.push(payload.model);
             return Response.json({ choices: [{ message: { content: validModelContent }, finish_reason: 'stop' }] });
         };
-        const result = await generateWithFallback({ ...aiConfig, nvidia_models: nvidiaModels }, ['test-openrouter-key'], ['test-nvidia-key'], entries);
-        assert.equal(result.model_id, nvidiaModels[0]);
-        assert.deepEqual(requestedModels, [nvidiaModels[0]]);
+        const result = await generateWithFallback({ ...aiConfig, nvidia_models: [...aiConfig.nvidia_models].reverse() }, fallbackCredentials, entries);
+        assert.equal(result.model_id, 'kado');
+        assert.deepEqual(requestedModels, ['kado']);
     } finally {
         globalThis.fetch = originalFetch;
     }
+}
+
+// The 10 configured Kado safety identifiers rotate in order and wrap around.
+{
+    const seen = Array.from({ length: 11 }, () => nextKadoSafetyIdentifier(aiConfig.kado_safety_identifiers).safetyIdentifier);
+    assert.deepEqual([...new Set(seen.slice(0, 10))].sort(), [...aiConfig.kado_safety_identifiers].sort());
+    assert.equal(seen[10], seen[0]);
 }
 
 // Simulate full timeout consumption without waiting, and inspect the assigned budgets.
@@ -467,8 +498,8 @@ try {
         if (payload.model !== 'openrouter/free') return new Response('', { status: 503 });
         return Response.json({ model: 'test/free-model:free', choices: [{ message: { content: validModelContent } }] });
     };
-    await generateWithFallback({ ...aiConfig, nvidia_request_timeout_ms: 1_200_000, openrouter_request_timeout_ms: 1_200_000, overall_task_timeout_ms: 1_500_000 }, ['test-openrouter-key'], ['test-nvidia-key'], entries);
-    assert.deepEqual(budgetEvents.filter(event => event.event === 'REQUEST_START').map(event => event.timeout_ms), [500_000, 500_000, 500_000]);
+    await generateWithFallback({ ...aiConfig, kado_request_timeout_ms: 1_200_000, openrouter_request_timeout_ms: 1_200_000, overall_task_timeout_ms: 1_500_000 }, fallbackCredentials, entries);
+    assert.deepEqual(budgetEvents.filter(event => event.event === 'REQUEST_START').map(event => event.timeout_ms), [750_000, 1_000_000]);
 } finally {
     Date.now = originalDateNow;
     console.log = originalBudgetLog;
@@ -484,8 +515,8 @@ try {
         return new Response('', { status: 503 });
     };
     await assert.rejects(
-        () => generateWithFallback(aiConfig, ['test-openrouter-key'], ['test-nvidia-key'], entries),
-        error => error?.code === 'AI_FALLBACK_BUDGET_EXHAUSTED' && error.message.includes('stepfun-ai/step-5-preview'),
+        () => generateWithFallback(aiConfig, fallbackCredentials, entries),
+        error => error?.code === 'AI_FALLBACK_BUDGET_EXHAUSTED' && error.message.includes('openrouter/free'),
     );
     assert.equal(exhaustedBudgetRequests, 1);
 } finally {
@@ -506,6 +537,7 @@ assert.match(diagnosticArtifact, /--- raw response\/error body ---/);
 const firstRecordedRequest = diagnosticArtifact.split('--- request ---\n', 2)[1].split('\n================================================================================', 1)[0];
 assert.doesNotThrow(() => JSON.parse(firstRecordedRequest));
 assert.equal(diagnosticArtifact.includes(process.env.NVIDIA_API_KEY), false);
+assert.equal(diagnosticArtifact.includes(process.env.KADO_API_KEY), false);
 assert.equal(diagnosticArtifact.includes(process.env.XBANGDAN_API_URL), false);
 
 initializeModelOutputArtifact();
